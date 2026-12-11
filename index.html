@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#121214">
+<title>Sesin Şekli</title>
+<style>
+  :root { --bg:#121214; --line:#2a2a33; --text:#e9e6df; --muted:#8d8a84; --accent:#f0b35a; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  main { max-width:560px; margin:0 auto; padding:max(28px, env(safe-area-inset-top)) 18px max(40px, env(safe-area-inset-bottom)); display:flex; flex-direction:column; align-items:center; text-align:center; }
+  @media (max-width:480px) { h1 { font-size:24px !important; } .sub { font-size:14px; margin-bottom:18px !important; } }
+  h1 { font-size:28px; margin:0; letter-spacing:.3px; }
+  .sub { color:var(--muted); margin:6px 0 26px; }
+  .stage { position:relative; width:100%; aspect-ratio:1; cursor:pointer; }
+  .stage.ready { cursor:default; }
+  canvas { width:100%; height:100%; display:block; border-radius:8px; }
+  .drop { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:8px;
+          background:rgba(14,14,17,.55); border:2px dashed #4a4a56; border-radius:8px; transition:.2s; }
+  .drop b { font-size:19px; }
+  .drop span { color:var(--muted); font-size:13px; }
+  .stage:hover .drop, .drop.over { border-color:var(--accent); background:rgba(14,14,17,.4); }
+  .stage.ready .drop { display:none; }
+  .prog { width:100%; height:3px; margin-top:10px; background:#1c1c22; border-radius:2px; overflow:hidden; }
+  .prog i { display:block; height:100%; width:0; background:var(--accent); transition:width .2s linear; }
+  #status { min-height:24px; margin:18px 0 4px; color:var(--muted); }
+  #status.ok { color:var(--accent); font-weight:600; }
+  #notes { min-height:22px; font-size:14px; color:var(--muted); }
+  #notes b { color:var(--text); }
+  .actions { display:flex; gap:10px; margin-top:20px; width:100%; }
+  button { font:inherit; border-radius:10px; cursor:pointer; border:1px solid var(--line); background:#1c1c22; color:var(--text); padding:12px; }
+  button:disabled { opacity:.35; cursor:default; }
+  #dl { flex:1; background:var(--accent); color:#1a1408; border-color:var(--accent); font-weight:700; font-size:16px; }
+  #again { margin-top:16px; background:none; border:0; color:var(--muted); text-decoration:underline; padding:4px; font-size:14px; visibility:hidden; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Sesin Şekli</h1>
+  <p class="sub">Bir şarkı yükle, titreşimlerinin çizdiği deseni indir.</p>
+
+  <div class="stage" id="stage">
+    <canvas id="c" width="720" height="720"></canvas>
+    <div class="drop" id="drop"><b id="dropTitle">🎵 Ses dosyanı buraya bırak</b><span id="dropSub">ya da tıklayıp seç · mp3, wav, m4a, flac</span></div>
+  </div>
+  <div class="prog"><i id="prog"></i></div>
+
+  <div id="status"></div>
+  <div id="notes"></div>
+
+  <div class="actions">
+    <button id="dl" disabled>⬇ İndir</button>
+  </div>
+  <button id="again">Başka bir şarkı yükle</button>
+  <input type="file" id="file" accept="audio/*,.mp3,.wav,.m4a,.flac,.ogg,.aiff" hidden>
+</main>
+
+<script>
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const W = cv.width, H = cv.height, G = 400;
+const img = ctx.createImageData(W, H), buf = new Uint32Array(img.data.buffer);
+const rgb = (r, g, b) => (0xff << 24) | (b << 16) | (g << 8) | r;
+const PAGE = rgb(14,14,17), PLATE = rgb(34,35,42), SAND = rgb(240,226,182);
+const NOTES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const SOLFEJ = ['Do','Do#','Re','Re#','Mi','Fa','Fa#','Sol','Sol#','La','La#','Si'];
+const MAX_MODE = 90;
+
+const shape = 'circle';   // sadece daire plaka
+let modes = [];
+let layers = [];          // her nota için ayrı titreşim haritası (0..1)
+let phase = 'demo', formStep = 0, peaks = null, songName = '';
+const FORM_STEPS = 500, STEPS_PER_FRAME = 4;   // ≈ 2 saniye; kum ince çizgiye kadar çekilmez, dolgun bantlar kalır
+
+// ---------- Plaka fiziği ----------
+function besselJ(n, x) {
+  const N = 200; let s = 0;
+  for (let i = 0; i < N; i++) { const t = (i + 0.5) * Math.PI / N; s += Math.cos(n * t - x * Math.sin(t)); }
+  return s / N;
+}
+const zeroCache = {};
+function besselZeros(n, count) {
+  const zs = [], x0 = Math.max(0.1, n); let prev = besselJ(n, x0 - 0.05);  // J_n'nin ilk sıfırı n'den büyüktür; öncesi sayısal gürültü
+  for (let x = x0; x < 60 && zs.length < count; x += 0.05) {
+    const v = besselJ(n, x);
+    if (Math.sign(v) !== Math.sign(prev)) {
+      let a = x - 0.05, b = x;
+      for (let k = 0; k < 30; k++) { const m = (a + b) / 2; (Math.sign(besselJ(n, m)) === Math.sign(besselJ(n, a))) ? a = m : b = m; }
+      zs.push((a + b) / 2);
+    }
+    prev = v;
+  }
+  return zs;
+}
+// Plakanın rezonansları; "rel" = göreli frekans (plaka şarkıya akort edilince gerçek Hz'e çevrilir)
+function buildModes() {
+  const list = [];
+  if (shape === 'square') {
+    for (let n = 1; n <= 14; n++) for (let m = 0; m < n; m++) for (const s of [-1, 1]) list.push({ n, m, s, rel: n*n + m*m });
+  } else {
+    for (let n = 0; n <= 10; n++) {
+      zeroCache[n] = zeroCache[n] || besselZeros(n, 7);
+      zeroCache[n].forEach((k, i) => list.push({ n, m: i + 1, k, rel: k * k }));
+    }
+  }
+  list.sort((a, b) => a.rel - b.rel || (a.s || 0) - (b.s || 0));
+  return list.slice(0, MAX_MODE);
+}
+function computeRaw(md) {
+  const out = new Float32Array(G * G);
+  if (shape === 'square') {
+    const { n, m, s } = md, P = Math.PI;
+    for (let j = 0; j < G; j++) { const y = j / (G - 1);
+      for (let i = 0; i < G; i++) { const x = i / (G - 1);
+        out[j*G + i] = Math.cos(n*P*x) * Math.cos(m*P*y) + s * Math.cos(m*P*x) * Math.cos(n*P*y); } }
+  } else {
+    const { n, k } = md, T = new Float32Array(1001);
+    for (let r = 0; r <= 1000; r++) T[r] = besselJ(n, k * r / 1000);
+    for (let j = 0; j < G; j++) { const Y = 2 * j / (G - 1) - 1;
+      for (let i = 0; i < G; i++) { const X = 2 * i / (G - 1) - 1, r = Math.hypot(X, Y);
+        out[j*G + i] = r > 1 ? NaN : T[Math.round(r * 1000)] * Math.cos(n * Math.atan2(Y, X)); } }
+  }
+  return out;
+}
+function maxAbs(a) { let m = 0; for (let i = 0; i < a.length; i++) { const v = Math.abs(a[i]); if (v > m) m = v; } return m || 1; }
+// Modu kumun kullandığı 0..1 titreşim şiddetine çevir
+function toLayer(raw) {
+  const max = maxAbs(raw), a = new Float32Array(G * G);
+  for (let i = 0; i < a.length; i++) a[i] = Number.isNaN(raw[i]) ? 1 : Math.abs(raw[i]) / max;
+  return a;
+}
+
+// ---------- Kum ----------
+// Telefonda daha az kum (aynı görünüm, daha az işlem)
+const MOBILE = matchMedia('(pointer: coarse)').matches;
+const N = MOBILE ? 70000 : 120000, px = new Float32Array(N), py = new Float32Array(N), grp = new Uint8Array(N);
+function scatter() {
+  for (let i = 0; i < N; i++) {
+    if (shape === 'circle') { const r = Math.sqrt(Math.random()), t = Math.random() * 2 * Math.PI; px[i] = 0.5 + 0.5*r*Math.cos(t); py[i] = 0.5 + 0.5*r*Math.sin(t); }
+    else { px[i] = Math.random(); py[i] = Math.random(); }
+  }
+}
+function step(k) {
+  for (let i = 0; i < N; i++) {
+    let x = px[i], y = py[i];
+    // Her kum tanesi sadece kendi notasının titreşimini hisseder
+    const s = layers[grp[i]][((y * (G - 1)) | 0) * G + ((x * (G - 1)) | 0)] * k;
+    x += (Math.random() - 0.5) * s; y += (Math.random() - 0.5) * s;
+    if (shape === 'square') {
+      if (x < 0) x = -x; else if (x > 1) x = 2 - x;
+      if (y < 0) y = -y; else if (y > 1) y = 2 - y;
+    } else {
+      const X = 2*x - 1, Y = 2*y - 1, r = Math.hypot(X, Y);
+      if (r > 0.995) { x = 0.5 + 0.5 * X * 0.99 / r; y = 0.5 + 0.5 * Y * 0.99 / r; }
+    }
+    px[i] = x; py[i] = y;
+  }
+}
+// ---------- Çizim: bol kum stili ----------
+// Kumun yoğun olduğu yerler dolu şeftali rengi, titreşimin güçlü olduğu yerler yuvarlak siyah boşluk.
+// Plaka görünmez; şekli sadece kum çizer. Kenarlar tanecikli kalır.
+const BG = [18, 18, 20], FG = [234, 206, 180];
+const GRAIN = new Float32Array(1024);
+for (let i = 0; i < 1024; i++) GRAIN[i] = 1 - Math.exp(-(i / 128) * 6);
+const rc = {};
+function blur(a, t, w, h, r) {
+  const n = 2 * r + 1;
+  for (let y = 0; y < h; y++) { let s = 0; const row = y * w;
+    for (let x = -r; x < w + r; x++) {
+      if (x + r < w) s += a[row + x + r]; if (x - r - 1 >= 0) s -= a[row + x - r - 1];
+      if (x >= 0 && x < w) t[row + x] = s / n; } }
+  for (let x = 0; x < w; x++) { let s = 0;
+    for (let y = -r; y < h + r; y++) {
+      if (y + r < h) s += t[(y + r) * w + x]; if (y - r - 1 >= 0) s -= t[(y - r - 1) * w + x];
+      if (y >= 0 && y < h) a[y * w + x] = s / n; } }
+}
+// target: w×h piksel; plaka (ox, oy) köşesinden başlayan P×P kare alana çizilir
+function render(target, w, h, ox, oy, P) {
+  const key = [w, h, ox, oy, P, shape].join();
+  let C = rc[key];
+  if (!C) {
+    C = rc[key] = { d: new Float32Array(w * h), raw: new Float32Array(w * h), tmp: new Float32Array(w * h),
+                    noise: new Uint8Array(w * h), mask: new Uint8Array(w * h) };
+    for (let i = 0; i < w * h; i++) C.noise[i] = (Math.random() * 256) | 0;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const X = (x - ox) / P * 2 - 1, Y = (y - oy) / P * 2 - 1;
+      C.mask[y * w + x] = shape === 'circle' ? (X*X + Y*Y <= 1) : (Math.abs(X) <= 1 && Math.abs(Y) <= 1);
+    }
+  }
+  const { d, raw, tmp, noise, mask } = C;
+  d.fill(0);
+  const amt = 0.55 * (P / 720) * (P / 720) * (30000 / N) * 2.2;
+  for (let i = 0; i < N; i++) {
+    const fx = ox + px[i] * (P - 1), fy = oy + py[i] * (P - 1), x = fx | 0, y = fy | 0, dx = fx - x, dy = fy - y, o = y * w + x;
+    d[o] += amt * (1 - dx) * (1 - dy); d[o + 1] += amt * dx * (1 - dy);
+    d[o + w] += amt * (1 - dx) * dy;   d[o + w + 1] += amt * dx * dy;
+  }
+  raw.set(d);
+  const r = Math.max(2, Math.round(4 * P / 900));
+  blur(d, tmp, w, h, r); blur(d, tmp, w, h, r);
+  let m = 0, c = 0;
+  for (let i = 0; i < d.length; i++) if (mask[i]) { m += d[i]; c++; }
+  m = m / (c || 1) || 1;
+  const LO = 0.7, HI = 1.25;
+  for (let i = 0; i < d.length; i++) {
+    let u = (d[i] / m - LO) / (HI - LO); u = u < 0 ? 0 : u > 1 ? 1 : u; u = u * u * (3 - 2 * u);
+    const nz = noise[i] / 255, g = GRAIN[Math.min(1023, (raw[i] * 128) | 0)];
+    const t = Math.max(u * (0.88 + 0.12 * nz), g * 0.55), n = (nz - 0.5) * 12;
+    target[i] = rgb((BG[0] + n + (FG[0] - BG[0] - n) * t) | 0, (BG[1] + n + (FG[1] - BG[1] - n) * t) | 0, (BG[2] + n + (FG[2] - BG[2] - n) * t) | 0);
+  }
+}
+const MARGIN = 40;
+function draw() { render(buf, W, H, MARGIN, MARGIN, W - 2 * MARGIN); ctx.putImageData(img, 0, 0); }
+
+function loop(t) {
+  if (phase === 'demo') { step(0.012); draw(); }
+  else if (phase === 'listening') { listenTick(t || performance.now()); draw(); }
+  else if (phase === 'forming') {
+    // Önce güçlü sars (kum hızla dağılıp yolunu bulsun), sonra hafiflet (çizgiler keskinleşsin)
+    for (let s = 0; s < STEPS_PER_FRAME; s++) { step(0.03 - 0.02 * formStep / FORM_STEPS); formStep++; }
+    draw();
+    if (formStep >= FORM_STEPS) done();
+  }
+  requestAnimationFrame(loop);
+}
+
+// ---------- Şarkı analizi ----------
+function fft(re, im) {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1; for (; j & bit; bit >>= 1) j ^= bit; j ^= bit;
+    if (i < j) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = -2 * Math.PI / len, wr = Math.cos(ang), wi = Math.sin(ang), h = len >> 1;
+    for (let i = 0; i < n; i += len) { let cr = 1, ci = 0;
+      for (let k = 0; k < h; k++) {
+        const a = i + k, b = a + h, tr = re[b]*cr - im[b]*ci, ti = re[b]*ci + im[b]*cr;
+        re[b] = re[a] - tr; im[b] = im[a] - ti; re[a] += tr; im[a] += ti;
+        const t = cr*wr - ci*wi; ci = cr*wi + ci*wr; cr = t; } }
+  }
+}
+async function analyse(file) {
+  const ac = new (window.AudioContext || window.webkitAudioContext)();
+  const b = await ac.decodeAudioData(await file.arrayBuffer());
+  ac.close();
+  const ch = b.numberOfChannels, len = b.length, sr = b.sampleRate, data = [];
+  for (let c = 0; c < ch; c++) data.push(b.getChannelData(c));
+  const NF = 16384, HOP = NF / 2, frames = Math.floor((len - NF) / HOP) + 1;
+  if (len < NF) throw new Error('kısa');
+  const re = new Float64Array(NF), im = new Float64Array(NF), pow = new Float64Array(NF / 2), win = new Float64Array(NF);
+  for (let i = 0; i < NF; i++) win[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (NF - 1));
+  // Şarkının TAMAMI: baştan sona, yarı yarıya örtüşen kesitlerle hiçbir an atlanmadan → ortalama spektrum
+  for (let fr = 0; fr < frames; fr++) {
+    const st = fr * HOP;
+    for (let i = 0; i < NF; i++) { let s = 0; for (let c = 0; c < ch; c++) s += data[c][st + i]; re[i] = s / ch * win[i]; im[i] = 0; }
+    fft(re, im);
+    for (let k = 0; k < NF / 2; k++) pow[k] += re[k]*re[k] + im[k]*im[k];
+    if (fr % 20 === 0) await new Promise(r => setTimeout(r));   // sayfa donmasın
+  }
+  // Müzikal aralık (50–2000 Hz), hafif tiz telafisi (+1,5 dB/oktav)
+  const binHz = sr / NF, score = k => pow[k] * Math.sqrt(k);
+  // Sadece gerçek "nota" tepeleri: çevresindeki ±¼ oktavdan belirgin şekilde yüksek olanlar.
+  // Böylece kick'in geniş gümbürtüsü ve kayıttaki hışırtı nota sanılmaz.
+  const tonal = k => {
+    const a = Math.max(1, Math.round(k / Math.pow(2, 1/4))), z = Math.round(k * Math.pow(2, 1/4));
+    let sum = 0, n = 0; for (let j = a; j <= z; j++) if (Math.abs(j - k) > 2) { sum += pow[j]; n++; }
+    return pow[k] > 2.5 * sum / n;
+  };
+  const cands = [];
+  for (let k = Math.ceil(50 / binHz) + 1; k < 2000 / binHz; k++)
+    if (score(k) > score(k-1) && score(k) >= score(k+1) && tonal(k)) cands.push(k);
+  cands.sort((a, b) => score(b) - score(a));
+  const out = [], used = new Set();
+  for (const k of cands) {
+    if (out.length && score(k) < out[0].s * 0.05) break;
+    const l = Math.log(pow[k-1] + 1e-12), c0 = Math.log(pow[k] + 1e-12), r = Math.log(pow[k+1] + 1e-12);
+    const f = (k + 0.5 * (l - r) / (l - 2*c0 + r || 1)) * binHz;
+    const midi = Math.round(69 + 12 * Math.log2(f / 440));
+    if (used.has(midi)) continue;
+    used.add(midi);
+    const pc = ((midi % 12) + 12) % 12;
+    out.push({ f, s: score(k), note: NOTES[pc] + (Math.floor(midi / 12) - 1), solf: SOLFEJ[pc] });
+    if (out.length === 5) break;
+  }
+  out.forEach(p => p.w = p.s / out[0].s);
+  return out;
+}
+
+// ---------- Plakayı şarkıya akort et ve deseni kur ----------
+// En güçlü nota plakanın orta karmaşıklıktaki rezonansına akort edilir (ne çok sade ne çok sık).
+// Diğer notalar ona göre oktav içine katlanır: aynı nota hangi oktavda olursa olsun aynı deseni verir.
+const ANCHOR = 14;
+function noteToMode(f) {
+  const f0 = peaks ? peaks[0].f : 220;
+  let g = f; while (g > f0 * 2) g /= 2; while (g < f0 / 2) g *= 2;
+  const tune = f0 / modes[ANCHOR].rel;
+  let bi = 0, bd = Infinity;
+  modes.forEach((md, i) => { const d = Math.abs(Math.log(md.rel * tune / g)); if (d < bd) { bd = d; bi = i; } });
+  return bi;
+}
+function buildSignature(keepSand) {
+  modes = buildModes();
+  const weights = new Map();
+  for (const p of peaks) { const bi = noteToMode(p.f); weights.set(bi, (weights.get(bi) || 0) + p.w); }
+  // En güçlü 3 notanın titreşimi güçleriyle orantılı üst üste biner (bol kumda organik bantlar verir)
+  const list = [...weights].sort((a, b) => b[1] - a[1]).slice(0, 3);
+  const acc = new Float32Array(G * G);
+  for (const [i, w] of list) { const raw = computeRaw(modes[i]), mx = maxAbs(raw); for (let j = 0; j < acc.length; j++) acc[j] += w * raw[j] / mx; }
+  layers = [toLayer(acc)]; grp.fill(0);
+  if (!keepSand) scatter();   // dinlemeden geliyorsak kum kaldığı yerden devam etsin
+  formStep = 0; phase = 'forming';
+  setStatus('Desen oluşuyor…');
+  document.getElementById('dl').disabled = true;
+}
+
+// ---------- Akış ----------
+const stage = document.getElementById('stage'), fileIn = document.getElementById('file');
+function setStatus(t, ok) { const s = document.getElementById('status'); s.textContent = t; s.classList.toggle('ok', !!ok); }
+
+// ---------- Dinleme: şarkı çalar, kum müzikle akar ----------
+let ac = null, audioEl = null, analyser = null, gainNode = null, fd = null, td = null;
+let session = 0, audioDone = false, level = 0, liveIdx = -1, liveCand = -1, liveCandT = 0;
+const prog = document.getElementById('prog');
+
+const mmss = t => { t = Math.floor(t || 0); return Math.floor(t / 60) + ':' + String(t % 60).padStart(2, '0'); };
+function stopAudio() { if (audioEl) { audioEl.pause(); URL.revokeObjectURL(audioEl.src); audioEl = null; } }
+function setLiveMode(i) { liveIdx = i; layers = [toLayer(computeRaw(modes[i]))]; grp.fill(0); }
+// Analiz bitene kadar varsayılan akort; bitince plaka şarkının en pes notasına akort edilir
+
+function listenTick(now) {
+  if (audioEl && !audioEl.paused) {
+    // Ses şiddeti: hızlı yüksel, yavaş düş
+    analyser.getFloatTimeDomainData(td);
+    let sum = 0; for (let i = 0; i < td.length; i++) sum += td[i] * td[i];
+    const target = Math.min(1, Math.sqrt(sum / td.length) * 5);
+    level = target > level ? target : level * 0.92 + target * 0.08;
+    // O anki baskın frekans → plakanın en yakın rezonansı
+    analyser.getFloatFrequencyData(fd);
+    const binHz = ac.sampleRate / analyser.fftSize;
+    let best = -Infinity, bi = 0, bdb = -Infinity;
+    for (let k = Math.ceil(50 / binHz); k < 2000 / binHz; k++) {
+      const sc = Math.pow(10, fd[k] / 10) * Math.sqrt(k);
+      if (sc > best) { best = sc; bi = k; bdb = fd[k]; }
+    }
+    if (bdb > -80) {
+      const mi = noteToMode(bi * binHz);
+      if (mi !== liveCand) { liveCand = mi; liveCandT = now; }
+      else if (mi !== liveIdx && now - liveCandT > 250) setLiveMode(mi);   // titremesin diye kısa bekleme
+    }
+  } else level *= 0.9;
+  const k = 0.004 + 0.04 * level;      // kick/drop gelince kum sıçrar
+  step(k); step(k); step(k);
+
+  // Şarkı sonuna kadar dinlenir; bitince (ve tam analiz hazırsa) karar verilir
+  const cur = audioEl ? audioEl.currentTime : 0, dur = audioEl && audioEl.duration || 0;
+  if (dur) prog.style.width = Math.min(100, cur / dur * 100) + '%';
+  setStatus(!audioDone ? `“${songName}” dinleniyor… ${mmss(cur)} / ${mmss(dur)}`
+                       : 'Tam analiz tamamlanıyor…');
+  if (audioDone && peaks) finishListening();
+}
+
+function finishListening() {
+  const id = session;
+  if (gainNode) gainNode.gain.setTargetAtTime(0, ac.currentTime, 0.9);   // müzik yavaşça kısılsın
+  setTimeout(() => { if (id === session) stopAudio(); }, 4000);
+  buildSignature(true);
+}
+
+async function handleFile(f) {
+  if (!f) return;
+  const id = ++session;
+  stopAudio(); peaks = null;
+  songName = f.name.replace(/\.[^.]+$/, '');
+  stage.classList.add('ready');
+  document.getElementById('notes').textContent = '';
+  document.getElementById('again').style.visibility = 'hidden';
+  document.getElementById('dl').disabled = true;
+
+  // 1) Şarkıyı baştan sonuna çal
+  ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+  ac.resume();
+  if (!analyser) {
+    analyser = ac.createAnalyser(); analyser.fftSize = 8192; analyser.smoothingTimeConstant = 0.6;
+    fd = new Float32Array(analyser.frequencyBinCount); td = new Float32Array(analyser.fftSize);
+  }
+  audioEl = new Audio(URL.createObjectURL(f));
+  const src = ac.createMediaElementSource(audioEl);
+  gainNode = ac.createGain(); gainNode.gain.value = 1;
+  src.connect(analyser); src.connect(gainNode).connect(ac.destination);
+  audioDone = false;
+  audioEl.onended = () => { if (id === session) audioDone = true; };
+  audioEl.play().catch(() => { if (id === session) audioDone = true; });   // çalınamazsa sadece analizle devam
+
+  modes = buildModes(); scatter(); setLiveMode(ANCHOR);
+  level = 0; liveCand = -1; prog.style.width = '0';
+  phase = 'listening';
+
+  // 2) Aynı anda arka planda tüm dosyayı analiz et
+  try {
+    const res = await analyse(f);
+    if (id !== session) return;
+    if (!res.length) throw new Error('nota yok');
+    peaks = res;
+    document.getElementById('notes').innerHTML = 'En güçlü notalar: ' +
+      peaks.map(p => `<b>${p.note}</b> <small>${p.solf}</small>`).join(' · ');
+  } catch (e) {
+    if (id !== session) return;
+    stopAudio(); peaks = null; stage.classList.remove('ready'); prog.style.width = '0';
+    startDemo();
+    setStatus('Bu dosya okunamadı. mp3 veya wav ile tekrar dene.');
+  }
+}
+function done() {
+  phase = 'done';
+  prog.style.width = '0';
+  setStatus(`✓ “${songName}” hazır`, true);
+  document.getElementById('dl').disabled = false;
+  document.getElementById('again').style.visibility = 'visible';
+}
+
+function download() {
+  const S = 1080, o = document.createElement('canvas'); o.width = o.height = S;
+  const c = o.getContext('2d'), im = c.createImageData(S, S), b = new Uint32Array(im.data.buffer);
+  const P = 900;                                     // sadece desen, ortada; yazı yok
+  render(b, S, S, (S - P) / 2, (S - P) / 2, P);
+  c.putImageData(im, 0, 0);
+  const name = songName + ' - sesin şekli.png';
+  o.toBlob(async blob => {
+    // Telefonda paylaş menüsü açılır ("Resmi Kaydet" ile direkt Fotoğraflar'a); bilgisayarda normal indirme
+    const file = new File([blob], name, { type: 'image/png' });
+    if (MOBILE && navigator.canShare && navigator.canShare({ files: [file] })) {
+      try { await navigator.share({ files: [file] }); return; } catch (e) { if (e.name === 'AbortError') return; }
+    }
+    const a = document.createElement('a'); a.download = name; a.href = URL.createObjectURL(blob); a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  }, 'image/png');
+}
+
+// iPhone sesi ancak bir dokunuşla açar: dosya seçiciyi açarken ses motorunu da hazırla
+function unlockAudio() { ac = ac || new (window.AudioContext || window.webkitAudioContext)(); ac.resume(); }
+stage.onclick = () => { if (!stage.classList.contains('ready')) { unlockAudio(); fileIn.click(); } };
+if (MOBILE) {
+  document.getElementById('dropTitle').textContent = '🎵 Dokun, ses dosyanı seç';
+  document.getElementById('dropSub').textContent = 'mp3, wav, m4a, ses kaydı';
+}
+fileIn.onchange = () => { handleFile(fileIn.files[0]); fileIn.value = ''; };
+document.getElementById('again').onclick = () => { unlockAudio(); fileIn.click(); };
+document.getElementById('dl').onclick = download;
+const drop = document.getElementById('drop');
+document.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('over'); stage.classList.remove('ready'); });
+document.addEventListener('dragleave', e => { if (!e.relatedTarget) { drop.classList.remove('over'); if (peaks) stage.classList.add('ready'); } });
+document.addEventListener('drop', e => { e.preventDefault(); drop.classList.remove('over'); handleFile(e.dataTransfer.files[0]); });
+
+function startDemo() {
+  modes = buildModes(); layers = [toLayer(computeRaw(modes[shape === 'square' ? 8 : 5]))];
+  grp.fill(0); scatter(); phase = 'demo';
+}
+startDemo();
+loop();
+</script>
+</body>
+</html>
